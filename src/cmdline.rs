@@ -22,6 +22,7 @@ pub enum Command {
     StatusLight(super::statusled::Opt),
     Reboot(super::reboot::Opt),
     Siren(super::siren::Opt),
+    Orientation(super::orientation::Opt),
     Pir(super::pir::Opt),
     Aitrack(super::aitrack::Opt),
     Ptz(super::ptz::Opt),
