@@ -11,6 +11,7 @@ use gstreamer::{
     Structure,
 };
 use gstreamer_rtsp::RTSPUrl;
+use gstreamer_rtsp_server::ffi;
 use gstreamer_rtsp_server::prelude::*;
 use gstreamer_rtsp_server::subclass::prelude::*;
 use gstreamer_rtsp_server::RTSPMediaFactory;
@@ -19,7 +20,8 @@ use gstreamer_rtsp_server::{RTSP_PERM_MEDIA_FACTORY_ACCESS, RTSP_PERM_MEDIA_FACT
 use log::*;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 use tokio::sync::Mutex;
 
 /// The pipeline builder a factory calls for each new media. It gets the bin
@@ -28,7 +30,7 @@ pub(crate) type BuildCallback =
     dyn Fn(Element, MediaKey) -> AnyResult<Option<Element>> + Send + Sync;
 
 /// Generation counters for the shared medias of one factory, one per cache
-/// key (one per mount path).
+/// key. All aliases of one real stream use the same key.
 ///
 /// gst-rtsp-server caches a shared media under the key from `gen_key` and
 /// hands the cached media to every later client with that key. Up to 1.22
@@ -86,6 +88,8 @@ pub(crate) struct MediaKey {
     generations: Arc<MediaGenerations>,
     base: String,
     built: u64,
+    /// Includes time spent behind another request in the factory cache.
+    pub(crate) requested: Instant,
 }
 
 impl MediaKey {
@@ -101,7 +105,7 @@ thread_local! {
     /// thread within one construct call, so this pairs a new media with the
     /// exact key it will be cached under, even if the generation moves in
     /// between.
-    static LAST_KEY: RefCell<Option<(String, u64)>> = const { RefCell::new(None) };
+    static LAST_KEY: RefCell<Option<(String, u64, Instant)>> = const { RefCell::new(None) };
 }
 
 glib::wrapper! {
@@ -118,20 +122,8 @@ impl Default for NeoMediaFactory {
 impl NeoMediaFactory {
     fn new() -> Self {
         let factory = Object::new::<NeoMediaFactory>();
-        // Share one media - and therefore one camera stream - between every
-        // client on this path, instead of giving each client its own.
-        //
-        // With per-client medias, two clients on the same stream each call
-        // start_video for the same stream code (Main => 0). The camera then
-        // interleaves two subscriptions of the same stream over one Baichuan
-        // connection, which makes audio arrive in bursts relative to video
-        // and thrashes the audio anchor in MediaClock. Worse, StreamData's
-        // Drop sends VIDEO_STOP for that stream code, so whichever client
-        // leaves first stops the stream for the one still watching.
-        //
-        // Sharing is keyed per mount path, so clients must use the same path
-        // string (/AltasFixed2/main and /AltasFixed2/mainStream are different
-        // keys even though both are aliases of the same stream).
+        // A second subscription to the same Baichuan stream can interrupt
+        // the first. VIDEO_STOP identifies the stream, not the reader.
         factory.set_shared(true);
         factory.set_eos_shutdown(false);
         factory.set_stop_on_disconnect(false);
@@ -153,42 +145,67 @@ impl NeoMediaFactory {
         Ok(factory)
     }
 
-    pub(crate) fn add_permitted_roles<T: AsRef<str>>(&self, permitted_roles: &HashSet<T>) {
-        for permitted_role in permitted_roles {
-            let s = permitted_role.as_ref();
-            log::debug!("Adding {} as permitted user", s);
-            self.add_role_from_structure(
-                &Structure::builder(s)
-                    .field(RTSP_PERM_MEDIA_FACTORY_ACCESS, true)
-                    .field(RTSP_PERM_MEDIA_FACTORY_CONSTRUCT, true)
-                    .build(),
+    /// All spellings of a real camera path share one media and one
+    /// generation. A placeholder still uses GStreamer's per-path key.
+    pub(crate) fn share_aliases(&self, primary: &str) {
+        self.imp().primary.get_or_init(|| primary.to_owned());
+    }
+
+    /// Publish a complete permissions table in one swap. During playback
+    /// clients can still be reading the factory's previous table.
+    pub(crate) fn set_permitted_roles(&self, users: &HashSet<String>) {
+        // The Rust binding exposes individual role mutations only.
+        // SAFETY: GstRTSPPermissions is a GstMiniObject. The constructor
+        // transfers one reference and the factory takes its own below.
+        let permissions = unsafe {
+            gstreamer::MiniObject::from_glib_full(ffi::gst_rtsp_permissions_new().cast())
+        };
+        let add = |name: &str, construct: bool| {
+            let role = Structure::builder(name)
+                .field(RTSP_PERM_MEDIA_FACTORY_ACCESS, true)
+                .field(RTSP_PERM_MEDIA_FACTORY_CONSTRUCT, construct)
+                .build();
+            // SAFETY: The table is still private. GStreamer copies the role.
+            unsafe {
+                ffi::gst_rtsp_permissions_add_role_from_structure(
+                    permissions.as_mut_ptr().cast(),
+                    role.as_mut_ptr(),
+                );
+            }
+        };
+        for name in users {
+            add(name, true);
+        }
+        // Anonymous ACCESS permits a login challenge. Only explicit
+        // CONSTRUCT permission lets an anonymous viewer open media.
+        if !users.contains("anonymous") {
+            add("anonymous", false);
+        }
+        // SAFETY: Both objects stay alive until the factory holds a reference.
+        unsafe {
+            ffi::gst_rtsp_media_factory_set_permissions(
+                self.upcast_ref::<RTSPMediaFactory>().as_ptr(),
+                permissions.as_mut_ptr().cast(),
             );
         }
-        // During auth, first it binds anonymously. At this point it checks
-        // RTSP_PERM_MEDIA_FACTORY_ACCESS to see if anyone can connect
-        // This is done before the auth token is loaded, possibliy an upstream bug there
-        // After checking RTSP_PERM_MEDIA_FACTORY_ACCESS anonymously
-        // It loads the auth token of the user and checks that users
-        // RTSP_PERM_MEDIA_FACTORY_CONSTRUCT allowing them to play
-        // As a result of this we must ensure that if anonymous is not granted RTSP_PERM_MEDIA_FACTORY_ACCESS
-        // As a part of permitted users then we must allow it to access
-        // at least RTSP_PERM_MEDIA_FACTORY_ACCESS but not RTSP_PERM_MEDIA_FACTORY_CONSTRUCT
-        // Watching Actually happens during RTSP_PERM_MEDIA_FACTORY_CONSTRUCT
-        // So this should be OK to do.
-        // FYI: If no RTSP_PERM_MEDIA_FACTORY_ACCESS then server returns 404 not found
-        //      If yes RTSP_PERM_MEDIA_FACTORY_ACCESS but no RTSP_PERM_MEDIA_FACTORY_CONSTRUCT
-        //        server returns 401 not authourised
-        if !permitted_roles
-            .iter()
-            .map(|i| i.as_ref())
-            .collect::<HashSet<&str>>()
-            .contains(&"anonymous")
-        {
-            self.add_role_from_structure(
-                &Structure::builder("anonymous")
-                    .field(RTSP_PERM_MEDIA_FACTORY_ACCESS, true)
-                    .build(),
+    }
+
+    #[cfg(test)]
+    pub(crate) fn can_construct(&self, name: &str) -> bool {
+        let name = std::ffi::CString::new(name).unwrap();
+        // SAFETY: The getter transfers one reference to the permissions
+        // table. Both strings live through the permission check.
+        unsafe {
+            let ptr = ffi::gst_rtsp_media_factory_get_permissions(
+                self.upcast_ref::<RTSPMediaFactory>().as_ptr(),
             );
+            assert!(!ptr.is_null());
+            let _permissions = gstreamer::MiniObject::from_glib_full(ptr.cast());
+            ffi::gst_rtsp_permissions_is_allowed(
+                ptr,
+                name.as_ptr(),
+                RTSP_PERM_MEDIA_FACTORY_CONSTRUCT.as_ptr(),
+            ) != 0
         }
     }
 }
@@ -199,6 +216,7 @@ unsafe impl Sync for NeoMediaFactory {}
 pub(crate) struct NeoMediaFactoryImpl {
     call_back: Arc<Mutex<Option<Arc<BuildCallback>>>>,
     generations: Arc<MediaGenerations>,
+    primary: OnceLock<String>,
 }
 
 impl Default for NeoMediaFactoryImpl {
@@ -208,11 +226,19 @@ impl Default for NeoMediaFactoryImpl {
         Self {
             call_back: Arc::new(Mutex::new(None)),
             generations: Default::default(),
+            primary: OnceLock::new(),
         }
     }
 }
 
 impl NeoMediaFactoryImpl {
+    fn cache_base(&self, url: &RTSPUrl) -> Option<glib::GString> {
+        if let Some(primary) = self.primary.get() {
+            return Some(primary.as_str().into());
+        }
+        self.parent_gen_key(url)
+    }
+
     async fn set_callback<F>(&self, callback: F)
     where
         F: Fn(Element, MediaKey) -> AnyResult<Option<Element>> + Send + Sync + 'static,
@@ -220,7 +246,8 @@ impl NeoMediaFactoryImpl {
         self.call_back.lock().await.replace(Arc::new(callback));
     }
     fn build_pipeline(&self, media: Element, key: MediaKey) -> AnyResult<Option<Element>> {
-        match self.call_back.blocking_lock().as_ref() {
+        let callback = self.call_back.blocking_lock().clone();
+        match callback {
             Some(call) => {
                 let new_media = call(media, key);
                 match new_media {
@@ -239,25 +266,26 @@ impl NeoMediaFactoryImpl {
 impl ObjectImpl for NeoMediaFactoryImpl {}
 impl RTSPMediaFactoryImpl for NeoMediaFactoryImpl {
     fn gen_key(&self, url: &RTSPUrl) -> Option<glib::GString> {
-        let base = self.parent_gen_key(url)?;
+        let base = self.cache_base(url)?;
         let (key, generation) = self.generations.key(base.as_str());
-        LAST_KEY.with(|last| last.replace(Some((base.to_string(), generation))));
+        LAST_KEY.with(|last| last.replace(Some((base.to_string(), generation, Instant::now()))));
         Some(key.into())
     }
 
     fn create_element(&self, url: &RTSPUrl) -> Option<Element> {
-        let (base, built) = LAST_KEY
+        let (base, built, requested) = LAST_KEY
             .with(|last| last.take())
             .or_else(|| {
-                let base = self.parent_gen_key(url)?.to_string();
+                let base = self.cache_base(url)?.to_string();
                 let (_, generation) = self.generations.key(&base);
-                Some((base, generation))
+                Some((base, generation, Instant::now()))
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|| (String::new(), 0, Instant::now()));
         let key = MediaKey {
             generations: self.generations.clone(),
             base,
             built,
+            requested,
         };
         self.parent_create_element(url).and_then(|orig| {
             self.build_pipeline(orig, key)
@@ -319,6 +347,67 @@ mod tests {
         // A late exit from the old media's pusher moves nothing.
         assert!(!gens.retire("8554/cam/main", old));
         assert_eq!(gens.key("8554/cam/main").0, healthy_key);
+    }
+
+    #[test]
+    fn stream_aliases_share_one_generation() {
+        gstreamer::init().unwrap();
+        let factory = NeoMediaFactory::new();
+        let key = |path: &str| {
+            let url = RTSPUrl::parse(&format!("rtsp://127.0.0.1:8554{path}"))
+                .1
+                .unwrap();
+            factory.imp().gen_key(&url).unwrap()
+        };
+        assert_ne!(key("/gate"), key("/gate/main"));
+        factory.share_aliases("/gate/main");
+        let first = key("/gate/main");
+        assert_eq!(first, key("/gate/MainStream"));
+        assert_eq!(first, key("/gate"));
+        assert!(factory.imp().generations.retire("/gate/main", 0));
+        assert_ne!(first, key("/gate"));
+        assert_eq!(key("/gate"), key("/gate/MainStream"));
+    }
+
+    #[test]
+    fn a_new_reader_does_not_interrupt_playback() {
+        use gstreamer::{Bin, Buffer, ClockTime, Pipeline, State};
+        use gstreamer_app::{AppSink, AppSrc};
+
+        gstreamer::init().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let factory = rt
+            .block_on(NeoMediaFactory::new_with_callback(|bin, _| Ok(Some(bin))))
+            .unwrap();
+        factory.set_launch("( appsrc name=frames is-live=true ! appsink name=out sync=false )");
+        factory.share_aliases("/gate/sub");
+        factory.set_permitted_roles(&HashSet::from(["alice".into()]));
+        let url = RTSPUrl::parse("rtsp://127.0.0.1:8554/gate/sub").1.unwrap();
+        let key = factory.imp().gen_key(&url).unwrap();
+        let bin = factory
+            .create_element(&url)
+            .unwrap()
+            .downcast::<Bin>()
+            .unwrap();
+        let src = bin.by_name("frames").unwrap().downcast::<AppSrc>().unwrap();
+        let sink = bin.by_name("out").unwrap().downcast::<AppSink>().unwrap();
+        let pipeline = Pipeline::new();
+        pipeline.add(&bin).unwrap();
+        let play = |byte: u8| {
+            src.push_buffer(Buffer::from_slice(vec![byte])).unwrap();
+            let sample = sink.try_pull_sample(ClockTime::from_seconds(3)).unwrap();
+            let frame = sample.buffer().unwrap().map_readable().unwrap();
+            assert_eq!(frame.as_slice(), &[byte]);
+        };
+        pipeline.set_state(State::Playing).unwrap();
+        play(1);
+        factory.set_permitted_roles(&HashSet::from(["alice".into(), "bob".into()]));
+        play(2);
+        pipeline.set_state(State::Null).unwrap();
+        assert!(factory.can_construct("alice"));
+        assert!(factory.can_construct("bob"));
+        assert!(!factory.can_construct("anonymous"));
+        assert_eq!(factory.imp().gen_key(&url).unwrap(), key);
     }
 
     /// Drives a real factory, so the cache behaviour is that of the

@@ -52,19 +52,11 @@
 //   - `"test"`: Switches to the gstreamer test image. Requires more cpu as the stream is fully reencoded
 //   - `"none"`: Resends the last iframe the camera. This does not reencode at all.  **Most use cases should use this one as it has the least effort on the cpu and gives what you would expect**
 //
-use anyhow::{anyhow, Context, Result};
-use gstreamer_rtsp_server::prelude::*;
+use anyhow::{Context, Result};
 use log::*;
-use neolink_core::bc_protocol::StreamKind;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tokio::{
-    sync::watch::channel as watch,
-    task::JoinSet,
-    time::{interval, Duration},
-};
-use tokio_stream::wrappers::IntervalStream;
-use tokio_stream::StreamExt;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]
@@ -75,7 +67,6 @@ mod gst;
 mod stream;
 
 use crate::common::{NeoInstance, NeoReactor};
-use factory::*;
 use stream::*;
 
 use super::config::{AudioCodec, CameraConfig, StreamConfig, UserConfig};
@@ -113,90 +104,28 @@ pub(crate) async fn main(_opt: Opt, reactor: NeoReactor) -> Result<()> {
         }
     });
 
-    // Thread for the Users from the config
+    // A camera with no explicit allowlist grants anonymous access only
+    // when no users exist. Install the credentials before mounting any path.
     let mut thread_config = reactor.config().await?;
+    let rtsp_config = thread_config.borrow_and_update().clone();
+    let mut cameras = HashMap::new();
+    configure(&rtsp, &reactor, &rtsp_config, &mut cameras).await?;
+
     let thread_cancel = global_cancel.clone();
     let thread_rtsp = rtsp.clone();
     set.spawn(async move {
-        tokio::select! {
-            _ = thread_cancel.cancelled() => AnyResult::Ok(()),
-            v = async {
-                let mut curr_users = HashSet::new();
-                loop {
-
-                    curr_users = thread_config.wait_for(|new_config|
-                        new_config.users.iter().cloned().collect::<HashSet<_>>() != curr_users
-                    ).await?.users.iter().cloned().collect::<HashSet<_>>();
-
-                    let config = thread_config.borrow().clone();
-                    if let Err(e) = apply_users(&thread_rtsp, &curr_users).await {
-                        log::error!("Could not setup TLS: {e}");
-                    }
-
-                    if config.certificate.is_none() && !curr_users.is_empty() {
-                        warn!(
-                            "Without a server certificate, usernames and passwords will be exchanged in plaintext!"
-                        )
-                    }
+        loop {
+            tokio::select! {
+                _ = thread_cancel.cancelled() => return AnyResult::Ok(()),
+                changed = thread_config.changed() => {
+                    changed.context("Camera config watcher")?;
+                    let config = thread_config.borrow_and_update().clone();
+                    configure(&thread_rtsp, &reactor, &config, &mut cameras).await?;
                 }
-            } => v
+            }
         }
     });
 
-    // Startup and stop cameras as they are added/removed to the config
-    let mut thread_config = reactor.config().await?;
-    let thread_cancel = global_cancel.clone();
-    let thread_rtsp = rtsp.clone();
-    let thread_reactor = reactor.clone();
-    set.spawn(async move {
-        let mut set = JoinSet::<AnyResult<()>>::new();
-        let thread_cancel2 = thread_cancel.clone();
-        tokio::select!{
-            _ = thread_cancel.cancelled() => AnyResult::Ok(()),
-            v = async {
-                let mut cameras: HashMap<String, CancellationToken> = Default::default();
-                let mut config_names = HashSet::new();
-                loop {
-                    config_names = thread_config.wait_for(|config| {
-                        let current_names = config.cameras.iter().filter(|a| a.enabled).map(|cam_config| cam_config.name.clone()).collect::<HashSet<_>>();
-                        current_names != config_names
-                    }).await.with_context(|| "Camera Config Watcher")?.clone().cameras.iter().filter(|a| a.enabled).map(|cam_config| cam_config.name.clone()).collect::<HashSet<_>>();
-
-                    for name in config_names.iter() {
-                        if ! cameras.contains_key(name) {
-                            log::info!("{name}: Rtsp Starting");
-                            let local_cancel = CancellationToken::new();
-                            cameras.insert(name.clone(),local_cancel.clone() );
-                            let thread_global_cancel = thread_cancel2.clone();
-                            let thread_rtsp2 = thread_rtsp.clone();
-                            let thread_reactor2 = thread_reactor.clone();
-                            let name = name.clone();
-                            set.spawn(async move {
-                                let camera = thread_reactor2.get(&name).await?;
-                                tokio::select!(
-                                    _ = thread_global_cancel.cancelled() => {
-                                        AnyResult::Ok(())
-                                    },
-                                    _ = local_cancel.cancelled() => {
-                                        AnyResult::Ok(())
-                                    },
-                                    v = camera_main(camera, &thread_rtsp2) => v,
-                                )
-                            }) ;
-                        }
-                    }
-
-                    for (running_name, token) in cameras.iter() {
-                        if ! config_names.contains(running_name) {
-                            token.cancel();
-                        }
-                    }
-                }
-            } => v,
-        }
-    });
-
-    let rtsp_config = reactor.config().await?.borrow().clone();
     info!(
         "Starting RTSP Server at {}:{}",
         &rtsp_config.bind_addr, rtsp_config.bind_port,
@@ -249,202 +178,147 @@ async fn apply_users(rtsp: &NeoRtspServer, curr_users: &HashSet<UserConfig>) -> 
     Ok(())
 }
 
-/// Top level camera entry point
-///
-/// It checks which streams are supported and then starts them
-async fn camera_main(camera: NeoInstance, rtsp: &NeoRtspServer) -> Result<()> {
-    let name = camera.config().await?.borrow().name.clone();
-    log::debug!("{name}: Camera Main");
-    let later_camera = camera.clone();
-    let (supported_streams_tx, supported_streams) = watch(HashSet::<StreamKind>::new());
+// The reactor may reuse a camera task for a new address. Never carry
+// stream capabilities or existing readers over to a different channel.
+#[derive(PartialEq)]
+struct Source {
+    address: Option<String>,
+    uid: Option<String>,
+    channel: u8,
+}
 
-    let mut set = JoinSet::new();
-    set.spawn(async move {
-        let mut i = IntervalStream::new(interval(Duration::from_secs(15)));
-        while i.next().await.is_some() {
-            let stream_info = later_camera
-                .run_passive_task(|cam| Box::pin(async move { Ok(cam.get_stream_info().await?) }))
-                .await?;
-
-            let new_supported_streams = stream_info
-                .stream_infos
-                .iter()
-                .flat_map(|stream_info| stream_info.encode_tables.clone())
-                .flat_map(|encode| match encode.name.as_str() {
-                    "mainStream" => Some(StreamKind::Main),
-                    "subStream" => Some(StreamKind::Sub),
-                    "externStream" => Some(StreamKind::Extern),
-                    new_stream_name => {
-                        log::debug!("New stream name {}", new_stream_name);
-                        None
-                    }
-                })
-                .collect::<HashSet<_>>();
-            supported_streams_tx.send_if_modified(|old| {
-                if *old != new_supported_streams {
-                    *old = new_supported_streams;
-                    true
-                } else {
-                    false
-                }
-            });
+impl From<&CameraConfig> for Source {
+    fn from(config: &CameraConfig) -> Self {
+        Self {
+            address: config.camera_addr.clone(),
+            uid: config.camera_uid.clone(),
+            channel: config.channel_id,
         }
-        AnyResult::Ok(())
-    });
+    }
+}
 
-    let mut camera_config = camera.config().await?.clone();
-    loop {
-        let restart_key = RestartKey::of(&camera_config.borrow_and_update());
-        let prev_stream_config = camera_config.borrow().stream;
-        let prev_stream_users = camera_config.borrow().permitted_users.clone();
-        let active_streams = prev_stream_config
-            .as_stream_kinds()
-            .drain(..)
-            .collect::<HashSet<_>>();
-        let use_splash = camera_config.borrow().use_splash;
-        let splash_pattern = camera_config.borrow().splash_pattern.to_string();
+struct RunningCamera {
+    camera: NeoInstance,
+    source: Source,
+    learned: LearnedStreams,
+    settings: RestartKey,
+    access: MountAccess,
+    task: JoinHandle<()>,
+}
 
-        // This select is for changes to camera_config.stream
-        break tokio::select! {
-            v = camera_config.wait_for(|config| RestartKey::of(config) != restart_key) => {
-                if let Err(e) = v {
-                    AnyResult::Err(e.into())
-                } else {
-                    // config.stream changed restart
+impl Drop for RunningCamera {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn permitted_users(config: &CameraConfig, users: &HashSet<String>) -> HashSet<String> {
+    match &config.permitted_users {
+        Some(p) if p.iter().any(|u| u == "anyone") => users.clone(),
+        Some(p) => p
+            .iter()
+            .filter(|u| u.as_str() == "anonymous" || users.contains(*u))
+            .cloned()
+            .collect(),
+        None if users.is_empty() => ["anonymous".to_string()].iter().cloned().collect(),
+        None => users.clone(),
+    }
+}
+
+/// Mounting does no camera I/O. Publish every initial path before accepting
+/// clients, and retire an old mount before installing its replacement.
+async fn configure(
+    rtsp: &NeoRtspServer,
+    reactor: &NeoReactor,
+    config: &crate::config::Config,
+    cameras: &mut HashMap<String, RunningCamera>,
+) -> Result<()> {
+    let users = config.users.iter().cloned().collect::<HashSet<_>>();
+    // Revoke retiring mounts before enabling any new credentials.
+    let names = users
+        .iter()
+        .map(|user| user.name.clone())
+        .filter(|name| name != "anyone" && name != "anonymous")
+        .collect::<HashSet<_>>();
+    let mut previous = std::mem::take(cameras);
+    let mut retained = Vec::new();
+    let mut wanted = Vec::new();
+    for conf in config.cameras.iter().filter(|c| c.enabled) {
+        let name = &conf.name;
+        let camera = match reactor.get(name).await {
+            Ok(camera) => camera,
+            Err(err) => {
+                // A newer update can remove a camera during this pass.
+                log::warn!("{name}: Cannot attach camera: {err}");
+                continue;
+            }
+        };
+        let settings = RestartKey::of(conf);
+        let source = Source::from(conf);
+        let allowed = permitted_users(conf, &names);
+        let mut learned = LearnedStreams::default();
+        if let Some(mut running) = previous.remove(name) {
+            if running.source == source && running.camera.camera().same_channel(&camera.camera()) {
+                if !running.task.is_finished()
+                    && running.settings == settings
+                    && running.access.retains_all(&allowed)
+                {
+                    retained.push((name, running, allowed));
                     continue;
                 }
-            },
-            v = async {
-                // This select handles enabling the right stream
-                // and setting up the users
-                let all_users = rtsp.get_users().await?.iter().filter(|a| *a != "anyone" && *a != "anonymous").cloned().collect::<HashSet<_>>();
-                let permitted_users: HashSet<String> = match &prev_stream_users {
-                    // If in the camera config there is the user "anyone", or if none is specified but users
-                    // are defined at all, then we add all users to the camera's allowed list.
-                    Some(p) if p.iter().any(|u| u == "anyone") => all_users,
-                    None if !all_users.is_empty() => all_users,
+                learned = running.learned.clone();
+            }
+            running.task.abort();
+            let _ = (&mut running.task).await;
+        }
+        wanted.push((name, camera, source, settings, allowed, learned));
+    }
+    for (_, mut running) in previous {
+        running.task.abort();
+        let _ = (&mut running.task).await;
+    }
 
-                    // The user specified permitted_users
-                    Some(p) => p.iter().cloned().collect(),
-
-                    // The user didn't specify permitted_users, and there are none defined anyway
-                    None => ["anonymous".to_string()].iter().cloned().collect(),
-                };
-
-                // Create the dummy factory
-                let dummy_factory = make_dummy_factory(use_splash, splash_pattern).await?;
-                dummy_factory.add_permitted_roles(&permitted_users);
-                let mut supported_streams_1 = supported_streams.clone();
-                let mut supported_streams_2 = supported_streams.clone();
-                let mut supported_streams_3 = supported_streams.clone();
-                tokio::select! {
-                    v = async {
-                        let name = camera.config().await?.borrow().name.clone();
-                        let mut paths = vec![
-                            format!("/{name}/main"),
-                            format!("/{name}/Main"),
-                            format!("/{name}/mainStream"),
-                            format!("/{name}/MainStream"),
-                            format!("/{name}/Mainstream"),
-                            format!("/{name}/mainstream"),
-                        ];
-                        paths.push(
-                            format!("/{name}")
-                        );
-                        // Create a dummy factory so that the URL will not return 404 while waiting
-                        // for configuration to compete
-                        //
-                        // This is for BI since it will give up forever on a 404 rather then retry
-                        //
-                        let mounts = rtsp
-                            .mount_points()
-                            .ok_or(anyhow!("RTSP server lacks mount point"))?;
-                        for path in paths.iter() {
-                            log::debug!("Path: {}", path);
-                            mounts.add_factory(path, dummy_factory.clone());
-                        }
-                        log::debug!("{}: Preparing at {}", name, paths.join(", "));
-
-                        supported_streams_1.wait_for(|ss| ss.contains(&StreamKind::Main)).await?;
-                        stream_main(camera.clone(), StreamKind::Main, rtsp, &permitted_users, &paths).await
-                    }, if active_streams.contains(&StreamKind::Main) => v,
-                    v = async {
-                        let name = camera.config().await?.borrow().name.clone();
-                        let mut paths = vec![
-                            format!("/{name}/sub"),
-                            format!("/{name}/Sub"),
-                            format!("/{name}/subStream"),
-                            format!("/{name}/SubStream"),
-                            format!("/{name}/Substream"),
-                            format!("/{name}/substream"),
-                        ];
-                        if ! active_streams.contains(&StreamKind::Main) {
-                            paths.push(
-                                format!("/{name}")
-                            );
-                        }
-
-                        // Create a dummy factory so that the URL will not return 404 while waiting
-                        // for configuration to compete
-                        //
-                        // This is for BI since it will give up forever on a 404 rather then retry
-                        //
-                        let mounts = rtsp
-                            .mount_points()
-                            .ok_or(anyhow!("RTSP server lacks mount point"))?;
-                        // Create the dummy factory
-                        for path in paths.iter() {
-                            log::debug!("Path: {}", path);
-                            mounts.add_factory(path, dummy_factory.clone());
-                        }
-                        log::debug!("{}: Preparing at {}", name, paths.join(", "));
-
-                        supported_streams_2.wait_for(|ss| ss.contains(&StreamKind::Sub)).await?;
-
-                        stream_main(camera.clone(), StreamKind::Sub, rtsp, &permitted_users, &paths).await
-                    }, if active_streams.contains(&StreamKind::Sub) => v,
-                    v = async {
-                        let name = camera.config().await?.borrow().name.clone();
-                        let mut paths = vec![
-                            format!("/{name}/extern"),
-                            format!("/{name}/Extern"),
-                            format!("/{name}/externStream"),
-                            format!("/{name}/ExternStream"),
-                            format!("/{name}/Externstream"),
-                            format!("/{name}/externstream"),
-                        ];
-                        if ! active_streams.contains(&StreamKind::Main) && ! active_streams.contains(&StreamKind::Sub) {
-                            paths.push(
-                                format!("/{name}")
-                            );
-                        }
-
-                        // Create a dummy factory so that the URL will not return 404 while waiting
-                        // for configuration to compete
-                        //
-                        // This is for BI since it will give up forever on a 404 rather then retry
-                        //
-                        let mounts = rtsp
-                            .mount_points()
-                            .ok_or(anyhow!("RTSP server lacks mount point"))?;
-                        for path in paths.iter() {
-                            log::debug!("Path: {}", path);
-                            mounts.add_factory(path, dummy_factory.clone());
-                        }
-                        log::debug!("{}: Preparing at {}", name, paths.join(", "));
-
-                        supported_streams_3.wait_for(|ss| ss.contains(&StreamKind::Extern)).await?;
-                        stream_main(camera.clone(), StreamKind::Extern, rtsp, &permitted_users, &paths).await
-                    }, if active_streams.contains(&StreamKind::Extern) => v,
-                    else => {
-                        // all disabled just wait here until config is changed
-                        futures::future::pending().await
-                    }
-                }
-            } => v,
-        };
-    }?;
-
+    apply_users(rtsp, &users).await?;
+    // Grant access only after replacing credentials. Keeping these factories
+    // alive preserves the shared media and existing viewers.
+    for (name, running, allowed) in retained {
+        running.access.grant(allowed);
+        cameras.insert(name.clone(), running);
+    }
+    if config.certificate.is_none() && !users.is_empty() {
+        warn!(
+            "Without a server certificate, usernames and passwords will be exchanged in plaintext!"
+        );
+    }
+    for (name, camera, source, settings, users, learned) in wanted {
+        let mounts = CameraMounts::new(
+            camera.clone(),
+            rtsp,
+            name,
+            &settings,
+            users,
+            learned.clone(),
+        )
+        .await;
+        match mounts {
+            Ok(mounts) => {
+                let access = mounts.access.clone();
+                let task = tokio::spawn(mounts.run());
+                cameras.insert(
+                    name.clone(),
+                    RunningCamera {
+                        camera,
+                        source,
+                        learned,
+                        settings,
+                        access,
+                        task,
+                    },
+                );
+            }
+            Err(err) => log::warn!("{name}: Cannot mount camera: {err}"),
+        }
+    }
     Ok(())
 }
 
@@ -454,8 +328,7 @@ async fn camera_main(camera: NeoInstance, rtsp: &NeoRtspServer) -> Result<()> {
 #[derive(Clone, Debug, PartialEq)]
 struct RestartKey {
     stream: StreamConfig,
-    permitted_users: Option<Vec<String>>,
-    use_splash: bool,
+    splash: Option<String>,
     audio_codec: AudioCodec,
 }
 
@@ -463,8 +336,9 @@ impl RestartKey {
     fn of(config: &CameraConfig) -> Self {
         Self {
             stream: config.stream,
-            permitted_users: config.permitted_users.clone(),
-            use_splash: config.use_splash,
+            splash: config
+                .show_rtsp_splash()
+                .then(|| config.splash_pattern.to_string()),
             audio_codec: config.audio_codec,
         }
     }
@@ -483,6 +357,77 @@ mod restart_key_tests {
     }
 
     #[test]
+    fn first_mount_uses_configured_roles() {
+        let mut cam = camera();
+        let everyone = ["reader".to_owned(), "staff".to_owned()]
+            .iter()
+            .cloned()
+            .collect();
+        assert_eq!(super::permitted_users(&cam, &everyone), everyone);
+        assert!(!super::permitted_users(&cam, &everyone).contains("anonymous"));
+        cam.permitted_users = Some(vec!["reader".to_owned()]);
+        let selected = super::permitted_users(&cam, &everyone);
+        assert_eq!(selected.len(), 1);
+        assert!(selected.contains("reader"));
+        cam.permitted_users = Some(vec!["anyone".to_owned()]);
+        assert_eq!(super::permitted_users(&cam, &everyone), everyone);
+        cam.permitted_users = None;
+        assert!(super::permitted_users(&cam, &Default::default()).contains("anonymous"));
+    }
+
+    #[test]
+    fn removed_login_retires_an_explicit_role() {
+        let mut cam = camera();
+        cam.permitted_users = Some(vec!["reader".into(), "staff".into()]);
+        let staff = std::iter::once("staff".to_owned()).collect();
+        assert_eq!(super::permitted_users(&cam, &staff), staff);
+        assert!(super::permitted_users(&cam, &Default::default()).is_empty());
+        cam.permitted_users = Some(vec!["reader".into(), "anonymous".into()]);
+        assert!(super::permitted_users(&cam, &staff).contains("anonymous"));
+    }
+
+    #[test]
+    fn retain_only_existing_viewers_when_access_expands() {
+        let mut cam = camera();
+        let staff = std::collections::HashSet::from(["staff".into()]);
+        let both = std::collections::HashSet::from(["staff".into(), "reader".into()]);
+        let access = super::MountAccess::default();
+        access.grant(super::permitted_users(&cam, &staff));
+        assert!(access.retains_all(&super::permitted_users(&cam, &both)));
+
+        let settings = RestartKey::of(&cam);
+        cam.permitted_users = Some(vec!["staff".into(), "reader".into()]);
+        assert_eq!(settings, RestartKey::of(&cam));
+        let expanded = super::permitted_users(&cam, &both);
+        assert!(access.retains_all(&expanded));
+        access.grant(expanded);
+        assert!(!access.retains_all(&staff));
+
+        // With no configured logins the default reader is anonymous.
+        // Adding the first login revokes that reader.
+        let anonymous = super::MountAccess::default();
+        anonymous.grant(super::permitted_users(&camera(), &Default::default()));
+        assert!(!anonymous.retains_all(&staff));
+    }
+
+    #[test]
+    fn capabilities_belong_to_one_camera_channel() {
+        let before = camera();
+        let source = super::Source::from(&before);
+        let mut changed = before.clone();
+        changed.stream = StreamConfig::Sub;
+        assert!(source == super::Source::from(&changed));
+        changed.channel_id += 1;
+        assert!(source != super::Source::from(&changed));
+        changed = before.clone();
+        changed.camera_uid = Some("other".to_owned());
+        assert!(source != super::Source::from(&changed));
+        changed = before;
+        changed.camera_addr = Some("192.0.2.2:9000".to_owned());
+        assert!(source != super::Source::from(&changed));
+    }
+
+    #[test]
     fn audio_codec_change_remounts() {
         let before = camera();
         let mut after = before.clone();
@@ -491,17 +436,29 @@ mod restart_key_tests {
     }
 
     #[test]
-    fn earlier_restart_settings_still_remount() {
+    fn stream_and_splash_changes_still_remount() {
         let before = camera();
         let mut stream = before.clone();
         stream.stream = StreamConfig::Sub;
-        let mut users = before.clone();
-        users.permitted_users = Some(vec!["me".to_string()]);
         let mut splash = before.clone();
         splash.use_splash = !before.use_splash;
-        for after in [stream, users, splash] {
+        for after in [stream, splash] {
             assert_ne!(RestartKey::of(&before), RestartKey::of(&after));
         }
+    }
+
+    #[test]
+    fn an_idle_camera_must_have_a_real_factory_to_wake_it() {
+        let mut config = camera();
+        config.use_splash = true;
+        let connected = RestartKey::of(&config);
+        assert!(connected.splash.is_some());
+        config.idle_disconnect = true;
+        let idle = RestartKey::of(&config);
+        assert!(idle.splash.is_none());
+        assert_ne!(connected, idle);
+        config.use_splash = false;
+        assert_eq!(idle, RestartKey::of(&config));
     }
 
     #[test]

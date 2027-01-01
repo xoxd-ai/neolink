@@ -47,23 +47,18 @@ impl StreamData {
     /// Pull data from the camera's buffer
     /// This returns raw BcMedia packets
     pub async fn get_data(&mut self) -> Result<Result<BcMedia>> {
-        if let Some(handle) = self.handle.as_mut() {
-            if handle.is_finished() {
-                self.abort_handle.cancel();
-                handle.await??;
-                return Err(Error::StreamFinished);
-            }
-        } else {
-            self.abort_handle.cancel();
-            return Err(Error::StreamFinished);
-        }
-        match self.rx.recv().await {
-            Some(data) => Ok(data),
-            None => {
-                self.abort_handle.cancel();
-                Err(Error::StreamFinished)
+        if self.handle.as_ref().is_some_and(|task| !task.is_finished()) {
+            if let Some(data) = self.rx.recv().await {
+                return Ok(data);
             }
         }
+        // The sender can close while recv is pending. Preserve a rejected
+        // START in either ordering so the caller knows whether it can retry.
+        self.abort_handle.cancel();
+        if let Some(handle) = self.handle.take() {
+            handle.await??;
+        }
+        Err(Error::StreamFinished)
     }
 
     /// Attempts to gracefully shutdown this will cancel the background task and send
@@ -95,10 +90,11 @@ impl BcCamera {
     ///
     /// Starts the video stream
     ///
-    /// The returned object manages the data stream, when it is dropped
-    /// the video stop signal is sent to the camera
+    /// Dropping the returned object stops the stream. On one connection a
+    /// second request for the same stream waits for the previous STOP to
+    /// complete or time out before starting. Different streams can overlap.
     ///
-    /// To pull frames from the camera's buffer use `recv_data` on the returned object
+    /// Use [`StreamData::get_data`] to read frames.
     ///
     /// The buffer_size represents number of compete messages so 1 would be one complete message
     /// which may be a single audio frame or a whole video key frame. If 0 a default of 100 is used
@@ -130,7 +126,16 @@ impl BcCamera {
         let channel_id = self.channel_id;
 
         let handle = task::spawn(async move {
-            let mut sub_video = connection.subscribe(MSG_ID_VIDEO, msg_num).await?;
+            let _handle = tokio::select! {
+                biased;
+                _ = abort_handle_thread.cancelled() => return Ok(()),
+                guard = connection.lock_video(stream) => guard,
+            };
+            let mut sub_video = tokio::select! {
+                biased;
+                _ = abort_handle_thread.cancelled() => return Ok(()),
+                sub = connection.subscribe(MSG_ID_VIDEO, msg_num) => sub?,
+            };
 
             // On an E1 and swann cameras:
             //  - mainStream always has a value of 0
@@ -188,21 +193,34 @@ impl BcCamera {
                 },
             );
 
-            sub_video.send(start_video).await?;
-
-            let msg = sub_video.recv().await?;
-            if let BcMeta {
-                response_code: 200, ..
-            } = msg.meta
-            {
-            } else {
-                return Err(Error::UnintelligibleReply {
-                    reply: std::sync::Arc::new(Box::new(msg)),
-                    why: "The camera did not accept the stream start command.",
-                });
+            tokio::select! {
+                biased;
+                _ = abort_handle_thread.cancelled() => return Ok(()),
+                sent = sub_video.send(start_video) => sent?,
             }
 
-            {
+            // Once START has been sent, the camera may already be streaming
+            // even if its acknowledgement is lost. Cancellation must still
+            // reach STOP without waiting for that acknowledgement.
+            let reply = tokio::select! {
+                biased;
+                _ = abort_handle_thread.cancelled() => None,
+                msg = sub_video.recv() => Some(msg?),
+            };
+            if let Some(msg) = reply {
+                if msg.meta.response_code == 400 {
+                    // Like the stream table, START can be refused during wakeup.
+                    return Err(Error::CameraServiceUnavailable {
+                        id: msg.meta.msg_id,
+                        code: msg.meta.response_code,
+                    });
+                }
+                if msg.meta.response_code != 200 {
+                    return Err(Error::UnintelligibleReply {
+                        reply: std::sync::Arc::new(Box::new(msg)),
+                        why: "The camera did not accept the stream start command.",
+                    });
+                }
                 let mut media_sub = sub_video.bcmedia_stream(strict);
 
                 tokio::select! {
@@ -218,6 +236,9 @@ impl BcCamera {
                 }
             }
 
+            // Release a poller blocked on the full video queue so it can
+            // process the STOP subscription on the same connection.
+            drop(sub_video);
             let stop_video = Bc::new_from_xml(
                 BcMeta {
                     msg_id: MSG_ID_VIDEO_STOP,
@@ -237,11 +258,10 @@ impl BcCamera {
                     ..Default::default()
                 },
             );
-            let mut sub_stop = connection.subscribe(MSG_ID_VIDEO_STOP, msg_num).await?;
-            sub_stop.send(stop_video).await?;
-
             tokio::select! {
                 v = async {
+                    let mut sub_stop = connection.subscribe(MSG_ID_VIDEO_STOP, msg_num).await?;
+                    sub_stop.send(stop_video).await?;
                     loop {
                         let msg = sub_stop.recv().await?;
                         if let BcMeta {
@@ -346,5 +366,96 @@ impl BcCamera {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bc_protocol::test_util::FakeCamera;
+    use tokio::time::{sleep, timeout, Duration};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_stop_cannot_cancel_the_next_viewer() {
+        // A STOP refers to a fixed stream handle. Withhold both replies
+        // so the old request spends the full two seconds tearing down.
+        let fake = FakeCamera::new(&["preview"], |_| Vec::new()).await.unwrap();
+        let tick = Duration::from_millis(5);
+        let open = |kind| fake.camera.start_video(kind, 1, true);
+        let first = open(StreamKind::Main).await.unwrap();
+        sleep(tick).await;
+        assert_eq!(fake.received_ids(), [MSG_ID_VIDEO]);
+        drop(first);
+        sleep(tick).await;
+        assert_eq!(fake.received_ids(), [MSG_ID_VIDEO, MSG_ID_VIDEO_STOP]);
+
+        // An abandoned waiter must neither start video nor send a second STOP.
+        let mut abandoned = open(StreamKind::Main).await.unwrap();
+        sleep(tick).await;
+        timeout(tick, abandoned.shutdown()).await.unwrap().unwrap();
+        let next = open(StreamKind::Main).await.unwrap();
+        sleep(tick).await;
+        assert_eq!(fake.received_ids(), [MSG_ID_VIDEO, MSG_ID_VIDEO_STOP]);
+
+        // The sub stream has its own handle and can start at once.
+        let other = open(StreamKind::Sub).await.unwrap();
+        sleep(tick).await;
+        assert_eq!(
+            fake.received_ids(),
+            [MSG_ID_VIDEO, MSG_ID_VIDEO_STOP, MSG_ID_VIDEO]
+        );
+        sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            fake.received_ids(),
+            [MSG_ID_VIDEO, MSG_ID_VIDEO_STOP, MSG_ID_VIDEO, MSG_ID_VIDEO]
+        );
+        drop((next, other));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_sends_stop_with_a_full_video_queue() {
+        let frame = BcMedia::Iframe(BcMediaIframe {
+            video_type: VideoType::H264,
+            microseconds: 0,
+            time: None,
+            data: vec![0; 8],
+        })
+        .serialize(Vec::new())
+        .unwrap();
+        let fake = FakeCamera::new(&["preview"], move |request| {
+            let meta = || BcMeta {
+                response_code: 200,
+                ..request.meta
+            };
+            let mut replies = vec![Bc::new_from_meta(meta())];
+            if request.meta.msg_id == MSG_ID_VIDEO {
+                // Fill both the video subscription and the poller's command queue.
+                replies.extend(
+                    (0..600)
+                        .map(|_| Bc::new(meta(), None, Some(BcPayloads::Binary(frame.clone())))),
+                );
+            }
+            replies
+        })
+        .await
+        .unwrap();
+        let mut stream = fake
+            .camera
+            .start_video(StreamKind::Main, 1, true)
+            .await
+            .unwrap();
+
+        // Paused time advances only once the unread stream stalls the poller.
+        let tick = Duration::from_millis(1);
+        sleep(tick).await;
+        let connection = fake.camera.get_connection();
+        let probe = connection.subscribe(MSG_ID_VIDEO_STOP, u16::MAX);
+        assert!(timeout(tick, probe).await.is_err());
+
+        timeout(Duration::from_secs(1), stream.shutdown())
+            .await
+            .expect("STOP blocked behind unread video")
+            .unwrap();
+        assert_eq!(fake.received_ids(), [MSG_ID_VIDEO, MSG_ID_VIDEO_STOP]);
     }
 }

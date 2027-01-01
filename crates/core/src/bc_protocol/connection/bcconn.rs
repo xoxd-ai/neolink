@@ -1,5 +1,5 @@
 use super::BcSubscription;
-use crate::{bc::model::*, Error, Result};
+use crate::{bc::model::*, bc_protocol::StreamKind, Error, Result};
 use futures::future::BoxFuture;
 use futures::sink::{Sink, SinkExt};
 use futures::stream::{Stream, StreamExt};
@@ -38,6 +38,7 @@ pub struct BcConnection {
     sink: Sender<Result<Bc>>,
     poll_commander: Sender<PollCommand>,
     rx_thread: RwLock<JoinSet<Result<()>>>,
+    video_handles: [tokio::sync::Mutex<()>; 3],
     cancel: CancellationToken,
     /// Test only. `subscribe_to_id` waits this long before it queues the
     /// subscription, so a test can make the subscriber slow on any runtime.
@@ -103,10 +104,25 @@ impl BcConnection {
             sink: sinker,
             poll_commander,
             rx_thread: RwLock::new(rx_thread),
+            video_handles: Default::default(),
             cancel,
             #[cfg(test)]
             subscribe_to_id_delay: None,
         })
+    }
+
+    /// Cameras address STOP by stream handle, even when the new request
+    /// has a different message number. A reconnect gets fresh handles.
+    pub(in crate::bc_protocol) async fn lock_video(
+        &self,
+        kind: StreamKind,
+    ) -> tokio::sync::MutexGuard<'_, ()> {
+        let index = match kind {
+            StreamKind::Main => 0,
+            StreamKind::Sub => 1,
+            StreamKind::Extern => 2,
+        };
+        self.video_handles[index].lock().await
     }
 
     pub(super) async fn send(&self, bc: Bc) -> crate::Result<()> {

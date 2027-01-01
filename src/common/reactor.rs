@@ -16,6 +16,7 @@ use tokio::{
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
+use validator::Validate;
 
 use super::{NeoCam, NeoInstance};
 #[cfg(feature = "pushnoti")]
@@ -39,7 +40,7 @@ pub(crate) struct NeoReactor {
 }
 
 impl NeoReactor {
-    pub(crate) async fn new(config: Config) -> Self {
+    pub(crate) async fn new(config: Config, rtsp_only: bool) -> Self {
         let (commad_tx, mut command_rx) = mpsc(100);
         #[cfg(feature = "pushnoti")]
         let (push_noti, mut pn_rx) = mpsc(10);
@@ -79,9 +80,9 @@ impl NeoReactor {
                                         let current_config: Config = (*thread_config_tx.borrow()).clone();
                                         if let Some(config) = current_config.cameras.iter().find(|cam| cam.name == name).cloned() {
                                             #[cfg(feature = "pushnoti")]
-                                            let cam = NeoCam::new(config, push_noti.clone()).await?;
+                                            let cam = NeoCam::new(config, rtsp_only, push_noti.clone()).await?;
                                             #[cfg(not(feature = "pushnoti"))]
-                                            let cam = NeoCam::new(config).await?;
+                                            let cam = NeoCam::new(config, rtsp_only).await?;
                                             Result::Ok(Some(
                                                 vac.insert(
                                                     cam,
@@ -179,6 +180,7 @@ impl NeoReactor {
     }
 
     pub(crate) async fn update_config(&self, new_config: Config) -> Result<()> {
+        new_config.validate()?;
         let (sender_tx, sender_rx) = oneshot();
         self.commander
             .send(NeoReactorCommand::UpdateConfig(new_config, sender_tx))
@@ -203,5 +205,39 @@ impl Drop for NeoReactor {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Config, NeoReactor};
+
+    #[tokio::test]
+    async fn duplicate_camera_names_leave_the_running_config_unchanged() {
+        let initial: Config = toml::from_str(
+            r#"
+            [[cameras]]
+            name = "gate"
+            username = "admin"
+            address = "192.0.2.1"
+            push_notifications = false
+            "#,
+        )
+        .unwrap();
+        let reactor = NeoReactor::new(initial.clone(), false).await;
+        let watch = reactor.config().await.unwrap();
+        let mut update = initial.clone();
+        let mut second = update.cameras[0].clone();
+        second.enabled = false;
+        update.cameras.push(second);
+
+        assert!(reactor.update_config(update.clone()).await.is_err());
+        assert!(!watch.has_changed().unwrap());
+        assert_eq!(*watch.borrow(), initial);
+
+        update.cameras[1].name = "yard".into();
+        reactor.update_config(update.clone()).await.unwrap();
+        assert!(watch.has_changed().unwrap());
+        assert_eq!(*watch.borrow(), update);
     }
 }

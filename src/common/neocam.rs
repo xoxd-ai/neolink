@@ -54,6 +54,7 @@ pub(crate) struct NeoCam {
 impl NeoCam {
     pub(crate) async fn new(
         config: CameraConfig,
+        rtsp_only: bool,
         #[cfg(feature = "pushnoti")] pn_request_tx: MpscSender<PnRequest>,
     ) -> Result<NeoCam> {
         let (commander_tx, commander_rx) = mpsc(100);
@@ -179,7 +180,7 @@ impl NeoCam {
             me.cancel.clone(),
         )
         .await;
-        me.set.spawn(async move { cam_thread.run().await });
+        me.set.spawn(async move { cam_thread.run(rtsp_only).await });
 
         // This thread monitors the motion
         let md_instance = instance.subscribe().await?;
@@ -394,8 +395,45 @@ impl NeoCam {
     }
 
     pub(crate) async fn update_config(&self, config: CameraConfig) -> Result<()> {
-        self.config_watch.send_replace(config);
+        publish_config(&self.config_watch, config);
         Ok(())
+    }
+}
+
+// The RTSP server applies user grants. They do not change the connection
+// to the camera. A watch notification here also restarts that connection.
+fn publish_config(sender: &WatchSender<CameraConfig>, config: CameraConfig) {
+    sender.send_if_modified(|current| {
+        current.permitted_users = config.permitted_users.clone();
+        if *current == config {
+            return false;
+        }
+        *current = config;
+        true
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reader_change_keeps_the_camera_connection() {
+        let config: crate::config::Config =
+            toml::from_str("[[cameras]]\nname='gate'\nusername='admin'\naddress='192.0.2.1:9000'")
+                .unwrap();
+        let mut camera = config.cameras[0].clone();
+        let (sender, receiver) = watch(camera.clone());
+        publish_config(&sender, camera.clone());
+        assert!(!receiver.has_changed().unwrap());
+        camera.permitted_users = Some(vec!["reader".into()]);
+        publish_config(&sender, camera.clone());
+        assert!(!receiver.has_changed().unwrap());
+        assert_eq!(*receiver.borrow(), camera);
+        camera.channel_id += 1;
+        publish_config(&sender, camera.clone());
+        assert!(receiver.has_changed().unwrap());
+        assert_eq!(*receiver.borrow(), camera);
     }
 }
 

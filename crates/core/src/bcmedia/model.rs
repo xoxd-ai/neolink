@@ -282,13 +282,11 @@ impl BcMediaAdpcm {
         self.data.len() as u32 - 4
     }
 
-    /// Returns duration in micro seconds;
+    /// Four bytes of predictor state precede two 8 kHz samples per data byte.
+    /// Count in microseconds per byte to avoid overflowing for a large packet.
     pub fn duration(&self) -> Option<u32> {
-        let samples = self.block_size() * 2;
-        // Always 8000Hz for ADPCM
-        const SAMPLE_FREQUENCY: u32 = 8000;
-        const MICROSECONDS: u32 = 1000000;
-        let duration = samples * MICROSECONDS / SAMPLE_FREQUENCY;
-        Some(duration)
+        use std::convert::TryFrom;
+        let bytes = u32::try_from(self.data.len()).ok()?.checked_sub(4)?;
+        bytes.checked_mul(250).filter(|us| *us > 0)
     }
 }
