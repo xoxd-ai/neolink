@@ -178,7 +178,69 @@ fn try_build_timestamp(
             .with_second(second)
             .ok_or(Error::TimeParse)?,
     )?;
-    let offset = UtcOffset::from_whole_seconds(timezone)?;
+    // Reolink counts seconds west of UTC. Validate the wire value before
+    // negating it so i32::MIN also returns an error.
+    let offset = -UtcOffset::from_whole_seconds(timezone)?;
 
     Ok(PrimitiveDateTime::new(date, time).assume_offset(offset))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bc_protocol::test_util::FakeCamera;
+    use time::macros::datetime;
+
+    async fn read_clock(time_zone: i32) -> Result<Option<OffsetDateTime>> {
+        let fake = FakeCamera::new(&["general"], move |request| {
+            vec![Bc::new_from_xml(
+                BcMeta {
+                    response_code: 200,
+                    class: 0,
+                    ..request.meta
+                },
+                BcXml {
+                    system_general: Some(SystemGeneral {
+                        version: xml_ver(),
+                        time_zone: Some(time_zone),
+                        year: Some(2026),
+                        month: Some(11),
+                        day: Some(29),
+                        hour: Some(15),
+                        minute: Some(39),
+                        second: Some(17),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )]
+        })
+        .await?;
+        let result = fake.camera.get_time().await;
+        assert_eq!(fake.received_ids(), [MSG_ID_GET_GENERAL]);
+        result
+    }
+
+    #[tokio::test]
+    async fn reads_the_same_wall_clock_west_and_east_of_utc() {
+        for (wire, expected) in [
+            (28_800, datetime!(2026-11-29 23:39:17 UTC)),
+            (-19_800, datetime!(2026-11-29 10:09:17 UTC)),
+            (0, datetime!(2026-11-29 15:39:17 UTC)),
+        ] {
+            let read = read_clock(wire).await.unwrap().expect("clock set");
+            assert_eq!(read, expected);
+            assert_eq!(read.offset().whole_seconds(), -wire);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_time_zones() {
+        for wire in [i32::MIN, -93_600, 93_600, i32::MAX] {
+            assert!(matches!(
+                read_clock(wire).await,
+                Err(Error::UnintelligibleReply { .. })
+            ));
+        }
+    }
 }
