@@ -18,6 +18,7 @@ static RE_MAXENC_SRC: Lazy<Regex> = Lazy::new(|| {
 });
 
 #[derive(Debug, Deserialize, Serialize, Validate, Clone, PartialEq)]
+#[validate(schema(function = "validate_camera_names"))]
 pub(crate) struct Config {
     #[validate(nested)]
     pub(crate) cameras: Vec<CameraConfig>,
@@ -101,6 +102,36 @@ pub(crate) enum StreamConfig {
 }
 
 impl StreamConfig {
+    /// The bare camera URL follows the first enabled kind in Main, Sub, Extern
+    /// order. A disabled kind must never acquire a mount.
+    #[cfg(feature = "gstreamer")]
+    pub(crate) fn rtsp_paths(&self, name: &str) -> Vec<(StreamKind, Vec<String>)> {
+        let active = self.as_stream_kinds();
+        let mut streams = Vec::new();
+        for (kind, lower, upper) in [
+            (StreamKind::Main, "main", "Main"),
+            (StreamKind::Sub, "sub", "Sub"),
+            (StreamKind::Extern, "extern", "Extern"),
+        ] {
+            if !active.contains(&kind) {
+                continue;
+            }
+            let mut paths = vec![
+                format!("/{name}/{lower}"),
+                format!("/{name}/{upper}"),
+                format!("/{name}/{lower}Stream"),
+                format!("/{name}/{upper}Stream"),
+                format!("/{name}/{upper}stream"),
+                format!("/{name}/{lower}stream"),
+            ];
+            if streams.is_empty() {
+                paths.push(format!("/{name}"));
+            }
+            streams.push((kind, paths));
+        }
+        streams
+    }
+
     #[cfg(feature = "gstreamer")]
     pub(crate) fn as_stream_kinds(&self) -> Vec<StreamKind> {
         match self {
@@ -230,6 +261,8 @@ pub(crate) struct CameraConfig {
     #[serde(default = "default_true", alias = "push", alias = "push_noti")]
     pub(crate) push_notifications: bool,
 
+    /// A viewer wakes an idle camera, so the initial request waits for
+    /// video instead of opening a splash that cannot wake the camera.
     #[serde(default = "default_false", alias = "idle", alias = "idle_disc")]
     pub(crate) idle_disconnect: bool,
 
@@ -286,6 +319,12 @@ pub(crate) enum DiscoveryScopeName {
 }
 
 impl CameraConfig {
+    /// Only an authorized viewer can wake an idle camera. A splash
+    /// factory owns no permit, so it cannot stand in for that request.
+    pub(crate) fn show_rtsp_splash(&self) -> bool {
+        self.use_splash && !self.idle_disconnect
+    }
+
     /// The scope local UID discovery uses for this camera. Validation has
     /// already refused an `interface` scope with no interface name.
     pub(crate) fn discovery_scope(&self) -> DiscoveryScope {
@@ -624,6 +663,39 @@ fn validate_username(name: &str) -> Result<(), ValidationError> {
     Ok(())
 }
 
+fn validate_camera_names(config: &Config) -> Result<(), ValidationError> {
+    // Camera lookup and MQTT password restoration also search disabled entries.
+    let mut names = HashSet::new();
+    for camera in &config.cameras {
+        if !names.insert(camera.name.as_str()) {
+            return Err(ValidationError::new("duplicate_camera_name").with_message(
+                format!(
+                    "Duplicate camera name {:?}. Give each camera a unique name, including disabled cameras.",
+                    camera.name
+                )
+                .into(),
+            ));
+        }
+    }
+    // A nested camera name may also be a stream alias on another camera.
+    #[cfg(feature = "gstreamer")]
+    {
+        let mut paths = HashSet::new();
+        for camera in config.cameras.iter().filter(|c| c.enabled) {
+            for (_, aliases) in camera.stream.rtsp_paths(&camera.name) {
+                for path in aliases {
+                    if !paths.insert(path) {
+                        return Err(ValidationError::new("duplicate_rtsp_path").with_message(
+                            "Two cameras share an RTSP path. Choose distinct camera names.".into(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_camera_config(camera_config: &CameraConfig) -> Result<(), ValidationError> {
     match (&camera_config.camera_addr, &camera_config.camera_uid) {
         (None, None) => Err(ValidationError::new(
@@ -642,6 +714,72 @@ fn validate_camera_config(camera_config: &CameraConfig) -> Result<(), Validation
             ValidationError::new("discovery_interface needs discovery_scope = \"interface\""),
         ),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod camera_name_tests {
+    use super::Config;
+    use validator::Validate;
+
+    #[cfg(feature = "gstreamer")]
+    #[test]
+    fn a_camera_cannot_shadow_an_enabled_stream_alias() {
+        let mut config: Config = toml::from_str(
+            r#"
+            [[cameras]]
+            name = "gate"
+            username = "admin"
+            address = "192.0.2.1"
+            [[cameras]]
+            name = "gate/main"
+            username = "admin"
+            address = "192.0.2.2"
+            "#,
+        )
+        .unwrap();
+        for name in [
+            "gate/main",
+            "gate/MainStream",
+            "gate/sub",
+            "gate/Externstream",
+        ] {
+            config.cameras[1].name = name.into();
+            assert!(config.validate().is_err());
+            config.cameras.reverse();
+            assert!(config.validate().is_err());
+            config.cameras.reverse();
+        }
+        config.cameras[1].name = "gate/drive".into();
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn duplicate_camera_names_are_invalid_even_when_disabled() {
+        let mut config: Config = toml::from_str(
+            r#"
+            [[cameras]]
+            name = "gate"
+            username = "admin"
+            address = "192.0.2.1"
+
+            [[cameras]]
+            name = "gate"
+            username = "admin"
+            uid = "test-only-uid"
+            password = "test-only-password"
+            "#,
+        )
+        .unwrap();
+        for (first, second) in [(true, true), (true, false), (false, true), (false, false)] {
+            config.cameras[0].enabled = first;
+            config.cameras[1].enabled = second;
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains("Duplicate camera name \"gate\""));
+            assert!(!error.contains("test-only-"));
+        }
+        config.cameras[1].name = "yard".into();
+        config.validate().unwrap();
     }
 }
 

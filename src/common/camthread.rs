@@ -35,19 +35,10 @@ impl NeoCamThread {
             camera_watch: camera_watch_tx,
         }
     }
-    async fn run_camera(&mut self, config: &CameraConfig) -> AnyResult<()> {
-        let name = config.name.clone();
+    async fn run_camera(&mut self, config: &CameraConfig, rtsp_only: bool) -> AnyResult<()> {
         log::trace!("Attempting connection with config: {config:?}");
         let camera = Arc::new(connect_and_login(config).await?);
         log::trace!("  - Connected");
-
-        sleep(Duration::from_secs(2)).await; // Delay a little since some calls will error if camera is waking up
-        if let Err(e) = update_camera_time(&camera, &name, config.update_time).await {
-            log::warn!("Could not set camera time, (perhaps missing on this camera of your login in not an admin): {e:?}");
-        }
-        sleep(Duration::from_secs(2)).await; // Delay a little since some calls will error if camera is waking up
-
-        self.camera_watch.send_replace(Arc::downgrade(&camera));
 
         let cancel_check = self.cancel.clone();
         // Now we wait for a disconnect
@@ -60,6 +51,7 @@ impl NeoCamThread {
                 Ok(())
             },
             v = async {
+                prepare_camera(&camera, config, rtsp_only, &self.camera_watch).await;
                 let mut interval = interval(Duration::from_secs(5));
                 let mut missed_pings = 0;
                 loop {
@@ -104,7 +96,7 @@ impl NeoCamThread {
     //
     // A watch sender is used to send the new camera
     // whenever it changes
-    pub(crate) async fn run(&mut self) -> AnyResult<()> {
+    pub(crate) async fn run(&mut self, rtsp_only: bool) -> AnyResult<()> {
         const MAX_BACKOFF: Duration = Duration::from_secs(5);
         const MIN_BACKOFF: Duration = Duration::from_millis(50);
 
@@ -131,7 +123,7 @@ impl NeoCamThread {
                     log::trace!("State changed to disconnect");
                     None
                 }
-                v = self.run_camera(&config) => {
+                v = self.run_camera(&config, rtsp_only) => {
                     Some(v)
                 }
             };
@@ -191,6 +183,40 @@ impl NeoCamThread {
 impl Drop for NeoCamThread {
     fn drop(&mut self) {
         self.cancel.cancel();
+    }
+}
+
+/// A receiver waiting for video can request stream info as soon as login
+/// and ability discovery finish. Keep the warmup for clock and ping calls.
+/// The caller races this future against disconnect and config changes.
+async fn prepare_camera(
+    camera: &Arc<BcCamera>,
+    config: &CameraConfig,
+    rtsp_only: bool,
+    watch: &WatchSender<Weak<BcCamera>>,
+) {
+    let early = rtsp_only && !config.show_rtsp_splash() && !config.update_time;
+    if early {
+        watch.send_replace(Arc::downgrade(camera));
+    }
+    let warmup = Duration::from_secs(2);
+    sleep(warmup).await;
+    let check = update_camera_time(camera, &config.name, config.update_time);
+    let result = if early {
+        // A sleeping clock service must not block connection health checks.
+        timeout(warmup, check)
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|r| r)
+    } else {
+        check.await
+    };
+    if let Err(e) = result {
+        log::warn!("{}: Could not check camera time: {e}", config.name);
+    }
+    sleep(warmup).await;
+    if !early {
+        watch.send_replace(Arc::downgrade(camera));
     }
 }
 
@@ -285,6 +311,38 @@ mod tests {
         })
         .await
         .expect("fake camera")
+    }
+
+    #[tokio::test]
+    async fn direct_rtsp_can_start_before_clock_reads_when_no_splash_will_be_shown() {
+        use futures::FutureExt;
+        let config: crate::config::Config =
+            toml::from_str("[[cameras]]\nname='gate'\nusername='admin'\naddress='192.0.2.1:9000'")
+                .unwrap();
+        for (rtsp, splash, idle, write, early) in [
+            (true, false, false, false, true),
+            (false, false, false, false, false),
+            (true, true, false, false, false),
+            (true, false, false, true, false),
+            (true, true, true, false, true),
+            (false, true, true, false, false),
+            (true, true, true, true, false),
+        ] {
+            let mut cfg = config.cameras[0].clone();
+            cfg.use_splash = splash;
+            cfg.idle_disconnect = idle;
+            cfg.update_time = write;
+            let (watch, rx) = tokio::sync::watch::channel(Weak::new());
+            let fake = camera_with_clock_in(2026).await;
+            let camera = Arc::new(fake.camera);
+            // Poll through login publication, then cancel during warmup.
+            assert!(prepare_camera(&camera, &cfg, rtsp, &watch)
+                .now_or_never()
+                .is_none());
+            assert_eq!(rx.borrow().upgrade().is_some(), early);
+            drop(camera);
+            assert!(rx.borrow().upgrade().is_none());
+        }
     }
 
     /// TIN-8227: with `update_time = false`, a camera that reports no time

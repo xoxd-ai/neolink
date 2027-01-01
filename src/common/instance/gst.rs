@@ -6,6 +6,7 @@ use neolink_core::{bc_protocol::StreamKind, bcmedia::model::BcMedia};
 use std::{
     future::Future,
     pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
     task::{Context, Poll},
 };
 use tokio::{
@@ -39,11 +40,24 @@ impl<T> Future for AbortOnDrop<T> {
 #[cfg(feature = "pushnoti")]
 use crate::common::PushNoti;
 
+// Until RTSP accepts the pipeline, only the connection whose stream
+// metadata was checked can start video. After handoff, the live pusher
+// retains its existing reconnect behavior.
+type Opening = Option<(Weak<BcCamera>, Arc<AtomicBool>)>;
+
 impl NeoInstance {
     /// Streams a camera source while not paused
     pub(crate) async fn stream_while_live(
         &self,
         stream: StreamKind,
+    ) -> AnyResult<MpscReceiver<BcMedia>> {
+        self.stream_while_live_on(stream, None).await
+    }
+
+    pub(crate) async fn stream_while_live_on(
+        &self,
+        stream: StreamKind,
+        opening: Opening,
     ) -> AnyResult<MpscReceiver<BcMedia>> {
         let config = self.config().await?.borrow().clone();
         let name = config.name.clone();
@@ -160,18 +174,22 @@ impl NeoInstance {
             tokio::spawn(
                 async move {
                     loop {
-                        if let Err(e) = camera_permit.aquired_users().await {
-                            break AnyResult::Err(e);
+                        tokio::select! {
+                            biased;
+                            _ = media_tx.closed() => break AnyResult::Ok(()),
+                            active = camera_permit.aquired_users() => active?,
                         }
                         log::debug!("Starting stream");
                         tokio::select! {
+                            biased;
+                            _ = media_tx.closed() => break AnyResult::Ok(()),
                             v = camera_permit.dropped_users() => {
                                 log::debug!("Dropped users: {v:?}");
                                 v
                             },
                             v = async {
                                 log::debug!("Getting stream");
-                                let mut stream = thread_camera.stream(stream).await?;
+                                let mut stream = thread_camera.stream(stream, opening.clone()).await?;
                                 log::debug!("Got stream");
                                 while let Some(media) = stream.recv().await {
                                     media_tx.send(media).await?;
@@ -199,39 +217,64 @@ impl NeoInstance {
 
             Ok(media_rx)
         } else {
-            self.stream(stream).await
+            self.stream(stream, opening).await
         }?;
 
         Ok(media_rx)
     }
 
     /// Streams a camera source
-    pub(crate) async fn stream(&self, stream: StreamKind) -> AnyResult<MpscReceiver<BcMedia>> {
+    async fn stream(
+        &self,
+        stream: StreamKind,
+        opening: Opening,
+    ) -> AnyResult<MpscReceiver<BcMedia>> {
         let (media_tx, media_rx) = tokio::sync::mpsc::channel(100);
         let config = self.config().await?.borrow().clone();
         let strict = config.strict;
         let thread_camera = self.clone();
-        tokio::task::spawn(
-            tokio::task::spawn(async move {
-                thread_camera
-                    .run_task(move |cam| {
-                        let media_tx = media_tx.clone();
-                        Box::pin(async move {
-                            let mut media_stream = cam.start_video(stream, 0, strict).await?;
-                            log::trace!("Camera started");
-                            while let Ok(media) = media_stream.get_data().await? {
-                                media_tx.send(media).await?;
+        tokio::spawn(async move {
+            // The receiver can leave while the camera is asleep, while it is
+            // starting video or between frames. A failed send covers none of
+            // those waits, so also stop the producer on receiver closure.
+            let result = tokio::select! {
+                biased;
+                _ = media_tx.closed() => return,
+                result = thread_camera.run_task(|cam| {
+                    let media_tx = media_tx.clone();
+                    let starting = opening.as_ref().is_some_and(|(_, accepted)| !accepted.load(Ordering::Acquire));
+                    let stale = opening.as_ref().is_some_and(|(source, accepted)| {
+                        !accepted.load(Ordering::Acquire) && !std::ptr::eq(source.as_ptr(), cam)
+                    });
+                    Box::pin(async move {
+                        if stale {
+                            return Err(anyhow!("Camera changed during stream startup"));
+                        }
+                        // A waking camera can refuse START after advertising a
+                        // stream. Retry only that explicit refusal. Dropping the
+                        // receiver on timeout cancels this loop and its sleep.
+                        'start: loop {
+                            let mut video = cam.start_video(stream, 0, strict).await?;
+                            loop {
+                                match video.get_data().await {
+                                    Ok(Ok(media)) => media_tx.send(media).await?,
+                                    Ok(Err(_)) => return AnyResult::Ok(()),
+                                    Err(neolink_core::Error::CameraServiceUnavailable {
+                                        id: neolink_core::bc::model::MSG_ID_VIDEO,
+                                        code: 400,
+                                    }) if starting => {
+                                        sleep(Duration::from_secs(1)).await;
+                                        continue 'start;
+                                    }
+                                    Err(err) => return Err(err.into()),
+                                }
                             }
-                            AnyResult::Ok(())
-                        })
+                        }
                     })
-                    .await
-            })
-            .and_then(|res| async move {
-                log::debug!("Camera finished streaming: {res:?}");
-                Ok(())
-            }),
-        );
+                }) => result,
+            };
+            log::debug!("Camera finished streaming: {result:?}");
+        });
 
         Ok(media_rx)
     }

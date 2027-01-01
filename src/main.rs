@@ -87,7 +87,11 @@ async fn main() -> Result<()> {
         .validate()
         .with_context(|| format!("Failed to validate the {:?} config file", conf_path))?;
 
-    let neo_reactor = NeoReactor::new(config.clone()).await;
+    #[cfg(feature = "gstreamer")]
+    let rtsp_only = matches!(opt.cmd, None | Some(Command::Rtsp(_)));
+    #[cfg(not(feature = "gstreamer"))]
+    let rtsp_only = false;
+    let neo_reactor = NeoReactor::new(config.clone(), rtsp_only).await;
 
     match opt.cmd {
         #[cfg(feature = "gstreamer")]
